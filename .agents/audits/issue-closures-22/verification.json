@@ -1,0 +1,20 @@
+{
+  "all_verified": true,
+  "issues": {
+    "22": {
+      "body_match": true,
+      "closed_at": "2026-10-10T17:25:05Z",
+      "comment_id": 6100218311,
+      "comment_updated": true,
+      "comment_url": "https://github.com/e-zz/logseq/issues/22#issuecomment-6100218311",
+      "state": "CLOSED",
+      "state_reason": "COMPLETED",
+      "updated_at": "2026-10-11T02:10:50Z"
+    }
+  },
+  "non_target_state_changes": {},
+  "repo": "e-zz/logseq",
+  "targets": [
+    22
+  ]
+}
