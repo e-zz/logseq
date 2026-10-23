@@ -305,11 +305,11 @@
    Pass `{:receipt true}` to opt into a structured receipt. This receipt
    accepts add/edit block and page operations. A `:verified` receipt checks the
    requested UUID, expected page and parent UUIDs (blocks only), requested title
-   when present, requested typed properties, and an ordinary visible block or
-   existing non-recycled page using worker DB readback; it does not claim SQLite
-   crash durability or search-index freshness. Dry runs return `:dry-run` with
-   planned UUIDs and perform no transaction. A post-transaction mismatch rejects
-   the call but does not roll back the completed transaction."
+   when present, requested typed property values and removals, and an ordinary
+   visible block or existing non-recycled page using worker DB readback; it does
+   not claim SQLite crash durability or search-index freshness. Dry runs return
+   `:dry-run` with planned UUIDs and perform no transaction. A post-transaction
+   mismatch rejects the call but does not roll back the completed transaction."
   [operations options*]
   (p/let [ops (js->clj operations :keywordize-keys true)
           {:keys [dry-run receipt] :as options} (js->clj options* :keywordize-keys true)

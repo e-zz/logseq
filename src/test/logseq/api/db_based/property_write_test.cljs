@@ -91,10 +91,12 @@
     (let [{:keys [page block property text-property many-property closed-property]} (fixture!)]
       (-> (api-test/with-plugin-api
            (fn []
-             (p/doseq [[key value] [[property "7"] [property nil] [property [7]] [property true]
+             (p/doseq [[key value] [[property "7"] [property [7]] [property true]
                                     [property {"value" 7}]
                                     [(str "not-a-uuid/" property) 7]
-                                    [text-property 7] [many-property 7] [closed-property 7]
+                                    [text-property 7] [many-property 7]
+                                    [many-property []]
+                                    [closed-property 7]
                                     ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" 7]]]
                (let [before (vec (d/datoms (conn/get-db) :eavt))]
                  (-> (upsert
@@ -104,7 +106,7 @@
                                   :data {:properties {key value}}}]) #js {})
                      (p/then #(is false (str "Must reject " key " " value)))
                      (p/catch (fn [error]
-                                (is (re-find #"must be|does not accept|requires a JSON array" (str error))
+                                (is (re-find #"must be|does not accept|requires a (non-empty )?JSON array" (str error))
                                     "Rejected by property preflight, not downstream importer")
                                 (is (= before (vec (d/datoms (conn/get-db) :eavt)))
                                     "Rejected batch leaves every datom unchanged"))))))))
@@ -311,7 +313,7 @@
           before (vec (d/datoms (conn/get-db) :eavt))]
       (-> (api-test/with-plugin-api
            (fn []
-             (p/doseq [value [bogus "NotAStatus" 42 nil]]
+             (p/doseq [value [bogus "NotAStatus" 42]]
                (-> (upsert
                      (json-ops [{:operation "edit" :entityType "block" :id task
                                  :data {:properties {status-prop-uuid value}}}])
@@ -353,7 +355,7 @@
           before (vec (d/datoms (conn/get-db) :eavt))]
       (-> (api-test/with-plugin-api
            (fn []
-             (p/doseq [value [nil "bullet" "Numbered" 1]]
+             (p/doseq [value ["bullet" "Numbered" 1]]
                (-> (upsert
                     (json-ops [{:operation "edit" :entityType "block" :id first-block
                                 :data {:properties {list-type-prop-uuid value}}}])
@@ -442,13 +444,11 @@
     (is (some? list-type) "hidden order-list-type is discoverable for write metadata")
     (is (= "List type" (:block/title list-type)))))
 
-;; NOTE: list-type removal (nil → bullet) is NOT supported through the importer
-;; path because build-existing-tx? merges attribute maps and cannot emit
-;; :db/retract. The UI handles removal via the outliner's batch-remove-property!
-;; which uses a real retract tx. This is a structural limitation of the import
-;; path, not a gap in the resolver. Documented here; the acceptance for LIST-4
-;; is "write a real numbered list; read back the real list property" which the
-;; list-type-numbered-write test covers.
+;; NOTE: the import path merges attribute maps and cannot emit :db/retract, so a
+;; list-type value can only be written here. Removal (numbering -> bullet) goes
+;; through the explicit null removal, which the API turns into the outliner's
+;; remove-block-property! (a real retract tx) instead of an import attribute.
+;; See `property-removal-*` tests below.
 
 ;; ============================================================================
 ;; Stage 1: generic, schema-driven typed properties on add/edit blocks.
@@ -562,8 +562,10 @@
 (deftest typed-scalars-reject-wrong-shape
   (async done
     (let [{:keys [target text website flag moment score]} (typed-fixture!)
+          ;; nil is a removal request rather than a wrong shape; see the
+          ;; property-removal tests.
           bad [[text 7] [website "not a url"] [flag "yes"] [moment "tomorrow"]
-               [score "3.5"] [text ["a"]] [score nil]]]
+               [score "3.5"] [text ["a"]]]]
       (-> (api-test/with-plugin-api
            (fn []
              (p/doseq [[key value] bad]
@@ -698,7 +700,9 @@
                      values (set (map #(:logseq.property/value (resolve-ref %))
                                       (get edited (keyword numbers))))]
                (is (= #{1 2 3} values) "importer unions many values instead of replacing")
-               (p/doseq [value [1 "x" nil []]]
+               ;; nil is no longer an invalid many value: it removes the property.
+               ;; Removal semantics are covered by the property-removal tests.
+               (p/doseq [value [1 "x" []]]
                  (let [before (vec (d/datoms (conn/get-db) :eavt))]
                    (-> (upsert
                         (json-ops [{:operation "edit" :entityType "block" :id target
@@ -1710,3 +1714,313 @@
                (is (uuid? uuid1) "the value node is identified by its uuid property"))))
            (p/catch #(is false (str "identity preservation test failed: " %)))
            (p/finally done)))))
+
+;; ============================================================================
+;; Stage 5: explicit property removal. A nil value in an edit operation's
+;; `properties` map unsets that property on the target block or page. The API
+;; turns it into the outliner's canonical removal op (a real retract plus
+;; value-node cleanup, the same path the UI's unset uses) inside the batch
+;; transaction of the import, so a removal is never a second transaction.
+;; ============================================================================
+
+(defn- prop-ident
+  "The :db/ident of a property addressed by its uuid string or ident keyword."
+  [key]
+  (let [db (conn/get-db)
+        ent (if (string? key)
+              (d/entity db [:block/uuid (uuid key)])
+              (d/entity db key))]
+    (:db/ident ent)))
+
+(defn- many-vals
+  "The canonical scalar values of a many-valued property. `key` is a property
+   uuid string or ident."
+  [block key]
+  (set (map (fn [v] (let [e (resolve-ref v)]
+                      (if (contains? e :logseq.property/value)
+                        (:logseq.property/value e)
+                        (:block/title e))))
+            (get block (prop-ident key)))))
+
+(deftest property-removal-unsets-scalar-many-and-closed-values
+  (async done
+    (let [{:keys [block ident property text-ident many-property closed-property]} (fixture!)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id block
+                                    :data {:properties {property 5
+                                                        text-ident "written"
+                                                        many-property [1 2]
+                                                        closed-property 1}}}])
+                        #js {})
+                     before (d/entity (conn/get-db) [:block/uuid (uuid block)])]
+               (is (= 5 (pval before ident)) "numeric value is set before removal")
+               (is (= "written" (pval before text-ident)) "text value is set before removal")
+               (is (= #{1 2} (many-vals before many-property)) "many values are set before removal")
+               (is (some? (get before (prop-ident closed-property)))
+                   "closed value is set before removal")
+               (p/let [_ (upsert
+                          (json-ops [{:operation "edit" :entityType "block" :id block
+                                      :data {:properties {property nil
+                                                          text-ident nil
+                                                          many-property nil
+                                                          closed-property nil}}}])
+                          #js {})
+                       after (d/entity (conn/get-db) [:block/uuid (uuid block)])]
+                 (is (nil? (pval after ident)) "a numeric property is removed by a null value")
+                 (is (nil? (pval after text-ident)) "a text property is removed by a null value")
+                 (is (empty? (many-vals after many-property))
+                     "a many-valued property is removed as a whole by a null value")
+                 (is (nil? (get after (prop-ident closed-property)))
+                     "a closed-value property is removed by a null value")
+                 (is (= "target" (:block/title after))
+                     "a property-only removal preserves the block title")
+                 (is (= (:block/order before) (:block/order after))
+                     "a property-only removal preserves the block order")
+                 (is (= (:db/id (:block/parent before)) (:db/id (:block/parent after)))
+                     "a property-only removal preserves the block parent")))))
+           (p/catch #(is false (str "removal test failed: " %)))
+           (p/finally done)))))
+
+(deftest property-removal-shares-the-write-transaction
+  (async done
+    (let [{:keys [block ident property text-ident]} (fixture!)
+          db-conn (conn/get-db nil false)
+          transactions (atom [])]
+      (d/listen! db-conn ::removal-write-tx #(swap! transactions conj (:tx-data %)))
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id block
+                                    :data {:properties {property nil
+                                                        text-ident "replaced"}}}])
+                        #js {})
+                     after (d/entity (conn/get-db) [:block/uuid (uuid block)])]
+               (is (nil? (pval after ident)) "the removal landed")
+               (is (= "replaced" (pval after text-ident)) "the write landed")
+               (is (= 1 (count @transactions))
+                   "the removal and the write commit in a single transaction"))))
+           (p/catch #(is false (str "removal transaction test failed: " %)))
+           (p/finally (fn []
+                        (d/unlisten! db-conn ::removal-write-tx)
+                        (done)))))))
+
+(deftest property-removal-requires-an-edit
+  (async done
+    (let [{:keys [page property]} (fixture!)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (let [before (vec (d/datoms (conn/get-db) :eavt))]
+               (-> (upsert
+                    (json-ops [{:operation "add" :entityType "block"
+                                :data {:page-id page :title "remove on add"
+                                       :properties {property nil}}}])
+                    #js {})
+                   (p/then #(is false "null on an add operation must be rejected"))
+                   (p/catch (fn [error]
+                              (is (re-find #"cannot be removed on an add operation" (str error))
+                                  "the rejection names the edit-only removal contract")
+                              (is (= before (vec (d/datoms (conn/get-db) :eavt)))
+                                  "the rejected batch writes nothing")))))))
+           (p/catch #(is false (str "add removal test failed: " %)))
+           (p/finally done)))))
+
+(deftest property-removal-of-an-unset-property-is-a-noop
+  (async done
+    (let [{:keys [block ident property]} (fixture!)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id block
+                                    :data {:properties {property nil}}}])
+                        #js {})
+                     once (d/entity (conn/get-db) [:block/uuid (uuid block)])
+                     _ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id block
+                                    :data {:properties {property nil}}}])
+                        #js {})
+                     twice (d/entity (conn/get-db) [:block/uuid (uuid block)])]
+               (is (nil? (pval once ident)) "removing an unset property is accepted")
+               (is (nil? (pval twice ident)) "removing it twice stays unset")
+               (is (= (:block/order once) (:block/order twice))
+                   "a repeated removal leaves the block untouched"))))
+           (p/catch #(is false (str "noop removal test failed: " %)))
+           (p/finally done)))))
+
+(deftest query-property-removal-is-rejected
+  (async done
+    (let [{:keys [block]} (fixture!)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id block
+                                    :data {:properties {"logseq.property/query"
+                                                        {:mode "simple" :content "(task Todo)"}}}}])
+                        #js {})
+                     before (vec (d/datoms (conn/get-db) :eavt))]
+               (-> (upsert
+                    (json-ops [{:operation "edit" :entityType "block" :id block
+                                :data {:properties {"logseq.property/query" nil}}}])
+                    #js {})
+                   (p/then #(is false "removing the query property must be rejected"))
+                   (p/catch (fn [error]
+                              (is (re-find #"cannot be removed" (str error))
+                                  "the rejection names the query coupling")
+                              (is (= before (vec (d/datoms (conn/get-db) :eavt)))
+                                  "the rejected removal leaves the db unchanged")))))))
+           (p/catch #(is false (str "query removal test failed: " %)))
+           (p/finally done)))))
+
+(deftest page-property-removal-unsets-the-value
+  (async done
+    (let [{:keys [page label]} (page-fixture!)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "page" :id page
+                                    :data {:properties {label "Ada"}}}])
+                        #js {})
+                     before (d/entity (conn/get-db) [:block/uuid (uuid page)])]
+               (is (= "Ada" (pval before label)) "the page property is set before removal")
+               (p/let [_ (upsert
+                          (json-ops [{:operation "edit" :entityType "page" :id page
+                                      :data {:properties {label nil}}}])
+                          #js {})
+                       after (d/entity (conn/get-db) [:block/uuid (uuid page)])]
+                 (is (nil? (pval after label)) "a page property is removed by a null value")
+                 (is (= "Person Page" (:block/title after))
+                     "the page title survives a property-only removal")))))
+           (p/catch #(is false (str "page removal test failed: " %)))
+           (p/finally done)))))
+
+(deftest receipt-verifies-property-removal
+  (async done
+    (let [{:keys [block ident property]} (fixture!)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id block
+                                    :data {:properties {property 9}}}])
+                        #js {})
+                     receipt* (upsert
+                               (json-ops [{:operation "edit" :entityType "block" :id block
+                                           :data {:properties {property nil}}}])
+                               #js {:receipt true})
+                     receipt (js->clj receipt* :keywordize-keys true)]
+               (is (= "verified" (:mode receipt)) "a removal verifies against the observed state")
+               (is (nil? (get-in receipt [:operations 0 :entity :properties ident]))
+                   "the receipt reports the removed property as absent")
+               (is (nil? (pval (d/entity (conn/get-db) [:block/uuid (uuid block)]) ident))))))
+           (p/catch #(is false (str "removal receipt test failed: " %)))
+           (p/finally done)))))
+
+(deftest task-status-removal-unsets-the-status
+  (async done
+    (let [{:keys [task]} (task-fixture!)
+          status-prop-uuid (status-uuid)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id task
+                                    :data {:properties {status-prop-uuid
+                                                        (status-todo-uuid (conn/get-db))}}}])
+                        #js {})
+                     before (d/entity (conn/get-db) [:block/uuid (uuid task)])]
+               (is (= :logseq.property/status.todo
+                      (:db/ident (:logseq.property/status before)))
+                   "the Task status is set before removal")
+               (p/let [_ (upsert
+                          (json-ops [{:operation "edit" :entityType "block" :id task
+                                      :data {:properties {status-prop-uuid nil}}}])
+                          #js {})
+                       after (d/entity (conn/get-db) [:block/uuid (uuid task)])]
+                 ;; The canonical unset also drops the Task tag when no other
+                 ;; task property is set, which is what the UI does.
+                 (is (nil? (:logseq.property/status after))
+                     "a null status removes the status")
+                 (is (not-any? #(= :logseq.class/Task (:db/ident %)) (:block/tags after))
+                     "the Task tag is dropped with the last task property")))))
+           (p/catch #(is false (str "status removal test failed: " %)))
+           (p/finally done)))))
+
+;; A property whose value equals its default falls back to the shared empty
+;; placeholder instead of being retracted. The receipt must still report the
+;; property as unset, otherwise every default-valued property would fail its
+;; own removal receipt.
+(deftest receipt-treats-the-empty-placeholder-as-unset
+  (let [{:keys [block ident]} (fixture!)]
+    (conn/transact! nil [[:db/add (:db/id (d/entity (conn/get-db) [:block/uuid (uuid block)]))
+                          ident :logseq.property/empty-placeholder]])
+    (let [db (conn/get-db)
+          [result :as results] (db-tools/read-upsert-blocks
+                                db
+                                [{:uuid block :properties {ident nil}}])]
+      (is (= 1 (count results)))
+      (is (not (:error result))
+          (str "the placeholder counts as unset: " (pr-str result)))
+      (is (nil? (get-in result [:properties ident]))
+          "the receipt reports no value for a removed property"))))
+
+;; A dry run must still validate the removal contract and write nothing. The
+;; shipped description promises both: invalid removals are rejected before any
+;; write, and a dry run performs no transaction.
+(deftest property-removal-dry-run-performs-no-write
+  (async done
+    (let [{:keys [page block property ident]} (fixture!)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id block
+                                    :data {:properties {property 5}}}])
+                        #js {})
+                     before (vec (d/datoms (conn/get-db) :eavt))
+                     _dry (upsert
+                           (json-ops [{:operation "edit" :entityType "block" :id block
+                                       :data {:properties {property nil}}}])
+                           #js {:dry-run true})]
+               (is (= before (vec (d/datoms (conn/get-db) :eavt)))
+                   "a dry-run removal writes nothing")
+               (is (= 5 (pval (d/entity (conn/get-db) [:block/uuid (uuid block)]) ident))
+                   "the property is still set after a dry-run removal")
+               (-> (upsert
+                    (json-ops [{:operation "add" :entityType "block"
+                                :data {:page-id page :title "dry-run removal on add"
+                                       :properties {property nil}}}])
+                    #js {:dry-run true})
+                   (p/then #(is false "a dry run must still reject null on an add operation"))
+                   (p/catch (fn [error]
+                              (is (re-find #"cannot be removed on an add operation" (str error))
+                                  "dry-run still validates the removal contract")))))))
+           (p/catch #(is false (str "dry-run removal test failed: " %)))
+           (p/finally done)))))
+
+;; The shipped description states that a bullet list is expressed by removing
+;; the list type with a null; that is a removal of a hidden built-in property,
+;; so it is covered explicitly rather than inferred from the scalar cases.
+(deftest list-type-removal-returns-the-block-to-a-bullet
+  (async done
+    (let [{first-block :first} (list-fixture!)
+          list-type-prop-uuid (list-type-uuid)]
+      (-> (api-test/with-plugin-api
+           (fn []
+             (p/let [_ (upsert
+                        (json-ops [{:operation "edit" :entityType "block" :id first-block
+                                    :data {:properties {list-type-prop-uuid "number"}}}])
+                        #js {})
+                     db (conn/get-db)
+                     numbered (db-property/lookup (d/entity db [:block/uuid (uuid first-block)])
+                                                  :logseq.property/order-list-type)]
+               (is (= "number" numbered) "the list type is numbered before the removal")
+               (p/let [_ (upsert
+                          (json-ops [{:operation "edit" :entityType "block" :id first-block
+                                      :data {:properties {list-type-prop-uuid nil}}}])
+                          #js {})
+                       after (d/entity (conn/get-db) [:block/uuid (uuid first-block)])]
+                 (is (nil? (db-property/lookup after :logseq.property/order-list-type))
+                     "a null list type removes it, which is how a bullet list is expressed")
+                 (is (= "first item" (:block/title after))
+                     "removing the list type leaves the title untouched")))))
+           (p/catch (fn [error] (is false (str "list-type removal test failed: " error))))
+           (p/finally done)))))
+

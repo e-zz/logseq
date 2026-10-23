@@ -795,11 +795,11 @@
        (= ident :logseq.property/query)
        [ident (resolve-query-property-value db prop property-id value block)]
 
-      (= ident :logseq.property/order-list-type)
+     (= ident :logseq.property/order-list-type)
       (do
         (when-not (and (string? value) (= (string/lower-case value) "number"))
           (throw (ex-info
-                  "List-type value must be the string \"number\" (a numbered/ordered list). \"bullet\" requires removal, which the import path does not support yet."
+                  "List-type value must be the string \"number\" (a numbered/ordered list). A bullet list is expressed by removing the property with a null value."
                   {:property property-id :value value})))
         [ident "number"])
 
@@ -811,7 +811,7 @@
                           {:property property-id})))
         (when (nil? value)
           (throw (ex-info (str "Closed-value property " (pr-str property-id)
-                               " does not accept null; removal is not supported")
+                               " does not accept null here; remove it with an operation-level null")
                           {:property property-id})))
         [ident (resolve-closed-choice prop property-id value)])
 
@@ -826,7 +826,7 @@
                           {:property property-id :value value})))
         (when (empty? value)
           (throw (ex-info (str "Many-valued property " (pr-str property-id)
-                               " requires a non-empty JSON array; removal is not supported")
+                               " requires a non-empty JSON array; pass an operation-level null to remove the property")
                           {:property property-id :value value})))
         (let [encoded (mapv #(resolve-typed-scalar db prop property-id type %) value)]
           ;; The importer unions cardinality-many values on edit; return a set so
@@ -845,7 +845,7 @@
                           {:property property-id :type type})))
         (when (nil? value)
           (throw (ex-info (str "Property " (pr-str property-id)
-                               " does not accept null; removal is not supported")
+                               " does not accept null here; remove it with an operation-level null")
                           {:property property-id})))
         [ident (resolve-typed-scalar db prop property-id type value)])))))
 
@@ -859,11 +859,27 @@
                       {:id id})))
     page))
 
+(defn- removed-property
+  "An explicit removal of one property from an edit target. Removal is only
+   expressible on an edit, and the controlled query property owns a value node
+   coupled to the Query class, so it cannot be dropped on its own."
+  [operation prop key id]
+  (when-not (= "edit" operation)
+    (throw (ex-info (str "Property " (pr-str key)
+                         " cannot be removed on an add operation; only edits remove properties")
+                    {:property key :operation operation})))
+  (when (= (:db/ident prop) :logseq.property/query)
+    (throw (ex-info (str "Query property " (pr-str key)
+                         " cannot be removed; its value node is coupled to the Query class")
+                    {:property key})))
+  {:block-uuid id :property-ident (:db/ident prop)})
+
 (defn- resolve-typed-properties
   "Stage-1/2 widened contract: existing schema-driven typed properties on
    add/edit blocks and pages. Every property in `data.properties` is located by
    UUID or exact qualified ident and validated against its real metadata before
-   any write."
+   any write. A nil value is an explicit removal of that property from the edit
+   target; every other value is a write."
   [db operations]
   (mapv
    (fn [{:keys [operation entityType data id] :as op}]
@@ -878,26 +894,33 @@
          (when (and (= "block" entityType) (= "edit" operation)
                     (:error (get-block db id {})))
            (throw (ex-info "Property edit requires an ordinary visible block" {:id id})))
-         (assoc op
-                ::typed-properties
-                (into {}
-                      (map (fn [[key value]]
-                             (let [prop (property-key->entity db key)
-                                   ;; The controlled query contract resolves advanced
-                                   ;; metadata against the edited block's current value node.
-                                   block (when (and (= "block" entityType) (= "edit" operation))
-                                           (d/entity db [:block/uuid (uuid id)]))]
-                               (assert-writable-property! prop key)
-                               (when (and (= (:db/ident prop) :logseq.property/query)
-                                          (not= entityType "block"))
-                                 (throw (ex-info (str "Query property " (pr-str key)
-                                                      " is supported only on add/edit block operations")
-                                                 {:property key :entity-type entityType})))
-                               (when (= (:db/ident prop) :logseq.property/query)
-                                 (swap! query-edit-ids conj id))
-                               (resolve-property-value db prop key value block)))
-                           (:properties data)))
-                ::query-tag? (seq @query-edit-ids)))))
+         (let [;; The controlled query contract resolves advanced metadata against
+               ;; the edited block's current value node.
+               block (when (and (= "block" entityType) (= "edit" operation))
+                       (d/entity db [:block/uuid (uuid id)]))
+               _ (when (and block (nil? (:block/page block)))
+                   (throw (ex-info "Block property edit requires a block to have a page"
+                                   {:id id})))
+               resolved
+               (mapv (fn [[key value]]
+                       (let [prop (property-key->entity db key)]
+                         (assert-writable-property! prop key)
+                         (when (and (= (:db/ident prop) :logseq.property/query)
+                                    (not= entityType "block"))
+                           (throw (ex-info (str "Query property " (pr-str key)
+                                                " is supported only on add/edit block operations")
+                                           {:property key :entity-type entityType})))
+                         (if (nil? value)
+                           {:remove (removed-property operation prop key id)}
+                           (do
+                             (when (= (:db/ident prop) :logseq.property/query)
+                               (swap! query-edit-ids conj id))
+                             {:entry (resolve-property-value db prop key value block)}))))
+                     (:properties data))]
+           (assoc op
+                  ::typed-properties (into {} (keep :entry resolved))
+                  ::removed-properties (mapv :remove (filter :remove resolved))
+                  ::query-tag? (seq @query-edit-ids))))))
    operations))
 
 (defn- get-ident [idents title]
@@ -995,20 +1018,31 @@
        (keep :id)
        set))
 
+(defn- block-edit-write?
+  "A block edit that contributes an import entry: a title write or a property
+   write. Property removals are carried separately by the import's
+   `:remove-properties` entries."
+  [op]
+  (and (= "block" (:entityType op))
+       (= "edit" (:operation op))
+       (or (contains? (:data op) :title)
+           (seq (::typed-properties op)))))
+
 (defn- ops->existing-pages-and-blocks
   "Groups existing-page adds, block edits and page property edits together,
    preserving nested add trees."
   [db operations idents index->parent adds-by-page]
   (let [new-page-ids (ops->new-page-ids operations)
         edits-by-page (->> operations
-                           (filter #(and (= "block" (:entityType %)) (= "edit" (:operation %))))
+                           (filter block-edit-write?)
                            (group-by (fn [op]
                                        (let [block (d/entity db [:block/uuid (uuid (:id op))])]
                                          (when-not (:block/page block)
                                            (throw (ex-info "Block edit operation requires a block to have a page." {})))
                                          (str (get-in block [:block/page :block/uuid]))))))
         page-edits (->> operations
-                        (filter #(and (= "page" (:entityType %)) (= "edit" (:operation %)))))
+                        (filter #(and (= "page" (:entityType %)) (= "edit" (:operation %))))
+                        (filter #(seq (::typed-properties %))))
         page-edit-props (into {} (map (fn [op] [(:id op) (::typed-properties op)])) page-edits)
         page-ids (distinct (concat (remove new-page-ids (keys adds-by-page))
                                    (keys edits-by-page)
@@ -1287,27 +1321,47 @@
    with closed values are refs too and are detected separately."
   #{:date :node :asset})
 
+(defn- property-unset?
+  "True when the entity carries no real value for `prop`: the attribute is
+   absent, a cardinality-many value is empty, or the stored value is the shared
+   empty placeholder a default value falls back to. This is the post-removal
+   state a receipt verifies."
+  [db entity prop]
+  (let [ident (:db/ident prop)
+        v (get entity ident)
+        placeholder? (fn [x]
+                       (or (= :logseq.property/empty-placeholder (:db/ident x))
+                           (and (map? x)
+                                (:db/id x)
+                                (= :logseq.property/empty-placeholder
+                                   (:db/ident (d/entity db (:db/id x)))))))]
+    (if (= :db.cardinality/many (:db/cardinality prop))
+      (or (nil? v) (empty? v))
+      (or (nil? v) (placeholder? v)))))
+
 (defn- canonical-expected-property
   "Canonical comparison form for a requested property value. Reuses the write
    resolver so the receipt measures exactly what the importer stores: ref values
    become uuid strings and many values stay sets. The controlled query property
-   canonicalizes to its mode/content envelope so the receipt verifies both."
+   canonicalizes to its mode/content envelope so the receipt verifies both. A nil
+   value is a requested removal and has no canonical value."
   [db key value]
   (let [prop (property-key->entity db key)
-        _ (assert-writable-property! prop key)
-        [_ encoded] (resolve-property-value db prop key value)]
-    (if (= (:db/ident prop) :logseq.property/query)
-      {:mode (:mode value)
-       :content (:block/title encoded)}
-      (let [canonical (fn canonical [v]
-                        (cond
-                          (and (vector? v) (= :block/uuid (first v))) (str (second v))
-                          (set? v) (set (map canonical v))
-                          ;; Structured property values (the controlled query) store
-                          ;; their content as the value node's title.
-                          (and (map? v) (:build/property-value v)) (:block/title v)
-                          :else v))]
-        (canonical encoded)))))
+        _ (assert-writable-property! prop key)]
+    (when-not (nil? value)
+      (let [[_ encoded] (resolve-property-value db prop key value)]
+        (if (= (:db/ident prop) :logseq.property/query)
+          {:mode (:mode value)
+           :content (:block/title encoded)}
+          (let [canonical (fn canonical [v]
+                            (cond
+                              (and (vector? v) (= :block/uuid (first v))) (str (second v))
+                              (set? v) (set (map canonical v))
+                              ;; Structured property values (the controlled query) store
+                              ;; their content as the value node's title.
+                              (and (map? v) (:build/property-value v)) (:block/title v)
+                              :else v))]
+            (canonical encoded)))))))
 
 (defn- observed-property-values
   "Canonical observed value(s) for one property on an entity, matching the shape
@@ -1343,22 +1397,29 @@
 (defn- verify-requested-properties
   "Compares each requested property value against observed post-write state.
    Single values must match exactly; many values are additive, so the requested
-   values must be a subset of the observed set. Returns `{:values {ident observed}}`
-   or `{:error ..}` with the expected/observed pair."
+   values must be a subset of the observed set. A nil request is a removal, so the
+   property must be unset. Returns `{:values {ident observed}}` or `{:error ..}`
+   with the expected/observed pair."
   [db entity properties]
   (reduce-kv
    (fn [acc key value]
      (if (:error acc)
        acc
        (let [prop (property-key->entity db key)
+             removal? (nil? value)
              expected (canonical-expected-property db key value)
              observed (observed-property-values db entity prop)
              many? (= :db.cardinality/many (:db/cardinality prop))
-             ok? (if many? (set/subset? expected observed) (= expected observed))]
+             ok? (cond
+                   removal? (property-unset? db entity prop)
+                   many? (set/subset? expected observed)
+                   :else (= expected observed))]
          (if ok?
-           (update acc :values assoc (:db/ident prop) observed)
+           (update acc :values assoc (:db/ident prop) (when-not removal? observed))
            (cond-> {:error (str "Receipt property " (pr-str key)
-                                " does not match the observed value")}
+                                (if removal?
+                                  " is still set after the requested removal"
+                                  " does not match the observed value"))}
              true (assoc :property key :expected expected :observed observed))))))
    {:values {}}
    (or properties {})))
@@ -1440,12 +1501,15 @@
          operations (resolve-typed-properties db operations)
          _ (doseq [op operations
                    :when (and (= "edit" (:operation op)) (= "block" (:entityType op)))]
-             (when-not (or (contains? (:data op) :title) (seq (::typed-properties op)))
-               (throw (ex-info "Block edit requires a title or non-empty properties" {}))))
+             (when-not (or (contains? (:data op) :title)
+                           (seq (::typed-properties op))
+                           (seq (::removed-properties op)))
+               (throw (ex-info "Block edit requires a title, a property write or a property removal" {}))))
          _ (doseq [op operations
                    :when (and (= "edit" (:operation op)) (= "page" (:entityType op)))]
-             (when-not (seq (::typed-properties op))
-               (throw (ex-info "Page property edit requires non-empty properties" {}))))
+             (when-not (or (seq (::typed-properties op))
+                           (seq (::removed-properties op)))
+               (throw (ex-info "Page property edit requires a non-empty properties map" {}))))
          _ (when receipt?
              (validate-receipt-operations! db operations))
          _ (when (and receipt?
@@ -1474,6 +1538,7 @@
                                  ;; namespace. Only user property idents need a config entry.
                                  (filter #(= "user.property" (namespace %))
                                          (mapcat #(keys (::typed-properties %)) operations))))
+         removed-properties (vec (mapcat ::removed-properties operations))
          import-edn
          (cond-> {}
            (seq pages-and-blocks)
@@ -1481,6 +1546,11 @@
            (seq classes)
            (assoc :classes classes)
            (seq properties)
-           (assoc :properties properties))]
+           (assoc :properties properties)
+           ;; Explicit property removals. The importer applies them on the batch
+           ;; conn through the canonical removal path, so they commit in the same
+           ;; transaction as the writes above.
+           (seq removed-properties)
+           (assoc :remove-properties removed-properties))]
      (validate-import-edn import-edn)
      import-edn)))

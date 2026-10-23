@@ -216,9 +216,27 @@
                          {:outliner-op :toggle-reaction})
           true)))))
 
+(defn- apply-imported-property-removals!
+  "Applies an import's explicit property removals on the batch conn, so they
+   commit in the same transaction as the imported writes. Each removal goes
+   through the canonical property removal path, which is also the UI's unset
+   path: default values, closed values, task status and orphaned property value
+   nodes are handled there. A removal is applied after the import, so a removal
+   and a write of the same property in one call resolve to the removal."
+  [conn removals]
+  (doseq [{:keys [block-uuid property-ident]} removals]
+    (outliner-property/remove-block-property!
+     conn
+     ;; The import EDN may cross a process boundary, so the uuid is normalized
+     ;; from either a uuid or its string form.
+     [:block/uuid (uuid (str block-uuid))]
+     property-ident)))
+
 (defn- import-edn-data
   [conn *result export-map {:keys [tx-meta validate-scope] :as import-options}]
-  (let [{:keys [error] :as txs}
+  (let [removals (:remove-properties export-map)
+        export-map (dissoc export-map :remove-properties)
+        {:keys [error] :as txs}
         (try (sqlite-export/build-import export-map @conn (dissoc import-options :tx-meta :validate-scope))
              (catch :default e
                (js/console.error "Import EDN error: " e)
@@ -232,12 +250,20 @@
     ;; (cljs.pprint/pprint txs)
     (if (or error (:error validation))
       (reset! *result {:error (or error (:error validation))})
-      (try
-        (ldb/transact! conn (:tx-data validation)
-                       (merge {::sqlite-export/imported-data? true} tx-meta))
-        (catch :default e
-          (js/console.error "Unexpected Import EDN error:" e)
-          (reset! *result {:error (str "Unexpected Import EDN error: " (pr-str (ex-message e)))}))))))
+      (let [import-error
+            (try
+              (ldb/transact! conn (:tx-data validation)
+                             (merge {::sqlite-export/imported-data? true} tx-meta))
+              nil
+              (catch :default e
+                (js/console.error "Unexpected Import EDN error:" e)
+                (str "Unexpected Import EDN error: " (pr-str (ex-message e)))))]
+        (if import-error
+          (reset! *result {:error import-error})
+          ;; Removals run only after the imported writes are staged, and their
+          ;; errors are never swallowed: an error must abort the whole batch
+          ;; instead of committing a partial write.
+          (apply-imported-property-removals! conn removals))))))
 
 (defn- apply-insert-blocks-op!
   [conn *result [blocks target-block-id opts]]
