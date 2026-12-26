@@ -69,3 +69,13 @@
   [repo expected-blocks]
   (let [conn (worker-state/get-datascript-conn repo)]
     (api-tools/read-upsert-blocks @conn expected-blocks)))
+
+(def-thread-api :thread-api/api-build-insert-block-tree
+  [repo args]
+  (let [conn (worker-state/get-datascript-conn repo)]
+    (api-tools/build-insert-block-tree @conn args)))
+
+(def-thread-api :thread-api/api-build-move-blocks
+  [repo args]
+  (let [conn (worker-state/get-datascript-conn repo)]
+    (api-tools/build-move-blocks @conn args)))

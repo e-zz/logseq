@@ -205,6 +205,8 @@
                             (seq successful-tx-ids) (assoc :success-tx-ids successful-tx-ids)
                             (some? failed-tx-id) (assoc :failed-tx-id failed-tx-id)
                             (seq missing-block-uuids) (assoc :missing-block-uuids (vec missing-block-uuids))
+                            (contains? message :error-detail) (assoc :error-detail (:error-detail message))
+                            (contains? message :retryable) (assoc :retryable (:retryable message))
                             (some? data) (assoc :data data))]
         (if (or (contains? message :success-tx-ids)
                 (contains? message :failed-tx-id))
@@ -224,6 +226,9 @@
   [repo client local-tx remote-tx remote-checksum]
   (require-non-negative remote-tx {:repo repo :type "hello"})
   (verify-sync-checksum! repo client local-tx remote-tx remote-checksum {:type "hello"})
+  ;; A socket can open and close before the server accepts the graph.
+  (when-let [reconnect (:reconnect client)]
+    (swap! reconnect assoc :attempt 0))
   (broadcast-rtc-state! client)
   (when (> remote-tx local-tx)
     (request-pull! client local-tx))
@@ -233,6 +238,7 @@
     :current-client-f current-client
     :broadcast-rtc-state!-f broadcast-rtc-state!
     :fail-fast-f fail-fast})
+  (sync-apply/resume-journal-downloads! repo client)
   (log/info :db-sync/handle-hello
             {:empty-inflight? (empty? @(:inflight client))
              :online? (worker-state/online?)

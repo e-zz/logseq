@@ -2,6 +2,7 @@
   "Immutable renderer snapshots loaded from the worker-owned graph database."
   (:require [cljs.cache :as cache]
             [clojure.set :as set]
+            [frontend.common.cache :as common-cache]
             [frontend.db.subs-loader :as loader]
             [frontend.state :as state]
             [promesa.core :as p]))
@@ -26,6 +27,10 @@
   (not= (require-revision! :block/tx-id (:block/tx-id old-block))
         (require-revision! :block/tx-id (:block/tx-id new-block))))
 
+(defn- empty-warm-cache
+  []
+  (common-cache/empty-lru warm-cache-size))
+
 (defn- empty-store
   [graph-id generation]
   {:graph-id graph-id
@@ -34,7 +39,7 @@
    :slots {}
    :resource-slot-keys #{}
    :watch-index {}
-   :warm (cache/lru-cache-factory {} :threshold warm-cache-size)})
+   :warm (empty-warm-cache)})
 
 (defonce ^:private *store (atom (empty-store (state/get-current-repo) 0)))
 (defonce ^:private *listeners (atom {}))
@@ -164,7 +169,8 @@
   [parent-uuid items]
   (->> items
        (map (fn [[child-uuid order :as item]]
-              (when-not (and (= 2 (count item)) (string? order))
+              (when-not (and (= 2 (count item))
+                             (or (nil? order) (string? order)))
                 (throw (ex-info "Invalid direct-child item"
                                 {:parent-uuid parent-uuid :item item})))
               [(require-uuid! :block/uuid child-uuid) order]))
@@ -308,9 +314,21 @@
     (when (and @reload? (mounted? slot-key))
       (start-load! slot-key))))
 
+(defn- missing-parent-error?
+  "The worker refuses to read the children of a parent that is gone (deleted, or an
+  inserted block undone, while its children slot was being loaded). Those children are
+  missing, like a deleted block, not a failed read: rendering the error throws in render
+  and replaces the app with the error screen."
+  [[kind _] error]
+  (and (= :children kind)
+       (= "Missing direct-children parent" (ex-message error))))
+
 (defn- load-error!
   [slot-key error]
-  (let [changed? (volatile! false)]
+  (let [changed? (volatile! false)
+        snapshot (if (missing-parent-error? slot-key error)
+                   {:status :missing}
+                   {:status :error :error error})]
     (swap! *store
            (fn [store]
              (let [current (store-slot store slot-key)]
@@ -318,8 +336,7 @@
                        (= :error (get-in current [:snapshot :status])))
                  (do (vreset! changed? true)
                      (-> store
-                         (assoc-in [:slots slot-key]
-                                   {:snapshot {:status :error :error error}})
+                         (assoc-in [:slots slot-key] {:snapshot snapshot})
                          (reindex-slot slot-key current nil)))
                  store))))
     (when @changed? (notify! slot-key))))
@@ -381,9 +398,17 @@
 
 (defn reset-graph!
   [graph-id]
-  (let [generation (inc (:generation @*store))
+  (let [previous-graph-id (:graph-id @*store)
+        ;; File-graph import restores the same graph after worker import without
+        ;; broadcasting renderer deltas. Mounted slots such as [:favorites] keep
+        ;; the same React subscription key, so they must reload here instead of
+        ;; staying on the empty pre-import snapshot (db-test #1619).
+        reload-mounted? (and (some? graph-id)
+                             (= graph-id previous-graph-id))
+        generation (inc (:generation @*store))
         resource-slot-keys (into #{} (filter #(= :resource (first %)))
                                  (keys @*listeners))
+        mounted-slot-keys (vec (keys @*listeners))
         listeners (mapcat vals (vals @*listeners))
         error (ex-info "Graph changed during renderer load" {:graph-id graph-id})]
     (clear-query-reloads!)
@@ -391,7 +416,11 @@
                           :resource-slot-keys resource-slot-keys))
     (reset! *in-flight {})
     (loader/reject-pending! error)
-    (run! (fn [listener] (listener)) listeners))
+    (run! (fn [listener] (listener)) listeners)
+    (when reload-mounted?
+      (doseq [slot-key mounted-slot-keys]
+        (when (mounted? slot-key)
+          (start-load! slot-key)))))
   nil)
 
 (defn- retry-mounted-errors!

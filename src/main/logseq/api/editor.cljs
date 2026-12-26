@@ -161,13 +161,37 @@
                  (route-handler/redirect-to-page! (:block/uuid page')))]
        (some-> page' sdk-utils/result->js)))))
 
+(def ^:private date-only-yyyy-mm-dd-re #"(\d{4})-(\d{2})-(\d{2})")
+
+(defn- valid-local-calendar-day?
+  [year month day]
+  (let [local (js/Date. year (dec month) day)]
+    (and (= year (.getFullYear local))
+         (= (dec month) (.getMonth local))
+         (= day (.getDate local)))))
+
+(defn journal-page-input->yyyy-mm-dd
+  "Resolve createJournalPage input to a yyyy-MM-dd calendar day.
+
+  A date-only YYYY-MM-DD string is that exact calendar day in every time zone.
+  Date objects, local date-time strings, and numeric timestamps use the local
+  calendar day of the parsed instant."
+  [date]
+  (if-let [[_ ys ms ds] (and (string? date) (re-matches date-only-yyyy-mm-dd-re date))]
+    (let [year (js/parseInt ys 10)
+          month (js/parseInt ms 10)
+          day (js/parseInt ds 10)]
+      (when (valid-local-calendar-day? year month day)
+        date))
+    (let [parsed (js/Date. date)]
+      (when-not (js/isNaN (.getTime parsed))
+        (-> (gdate/Date. parsed)
+            (date-time-util/format "yyyy-MM-dd"))))))
+
 (defn create_journal_page
   [^js date]
-  (let [date (js/Date. date)]
-    (when-let [datestr (and (not (js/isNaN (.getTime date)))
-                            (-> (gdate/Date. date)
-                                (date-time-util/format "yyyy-MM-dd")))]
-      (create_page datestr nil #js {:journal true :redirect false}))))
+  (when-let [datestr (journal-page-input->yyyy-mm-dd date)]
+    (create_page datestr nil #js {:journal true :redirect false})))
 
 (defn delete_page
   [name]
@@ -299,18 +323,26 @@
 (def move_block
   (fn [src-block-uuid target-block-uuid ^js opts]
     (p/let [src-block (<get-block src-block-uuid {:children? false})
-            target-block (<get-block target-block-uuid {:children? false})]
-      (let [{:keys [before children]} (bean/->clj opts)
-            move-to      (cond
-                           (boolean before)
-                           :top
+            target-block (<get-block target-block-uuid {:children? false})
+            {:keys [before children]} (bean/->clj opts)
+            ;; `before` puts the block right before target, i.e. after target's left sibling.
+            ;; The dnd `:top` move (first child of target's parent) is only the same
+            ;; place when target has no left sibling.
+            left-sibling (when (and before target-block)
+                           (db-async/<get-block-sibling (state/get-current-repo) (:db/id target-block) :left))]
+      (cond
+        (and before left-sibling)
+        (when-not (= (:block/uuid left-sibling) (:block/uuid src-block))
+          (editor-dnd-handler/move-blocks nil [src-block] left-sibling nil nil))
 
-                           (boolean children)
-                           :nested
+        before
+        (editor-dnd-handler/move-blocks nil [src-block] target-block nil :top)
 
-                           :else
-                           nil)]
-        (editor-dnd-handler/move-blocks nil [src-block] target-block nil move-to)))))
+        children
+        (editor-dnd-handler/move-blocks nil [src-block] target-block nil :nested)
+
+        :else
+        (editor-dnd-handler/move-blocks nil [src-block] target-block nil nil)))))
 
 (def get_block
   (fn [id ^js opts]

@@ -4,6 +4,11 @@ let expect_equal name expected actual =
   if expected = actual then pass
   else fail_test (Printf.sprintf "%s: expected %S, got %S" name expected actual)
 
+let expect_url_prefix name prefix url =
+  if Js.String.startsWith ~prefix url then pass
+  else
+    fail_test (Printf.sprintf "%s: expected prefix %S, got %S" name prefix url)
+
 let expect_string_vec name expected actual =
   if Vec.to_array actual = expected then pass
   else
@@ -264,6 +269,28 @@ let config ?graph ?repo ?output_format ?auth_path ?id_token ?access_token
     profile_session = None;
   }
 
+let default_oauth_idp = "https://logseq-prod.auth.us-east-1.amazoncognito.com"
+
+let sync_oauth_config ?(http_base = "http://127.0.0.1:18765")
+    ?(ws_url = "ws://127.0.0.1:18765/sync/%s") ~root extra =
+  let auth_path = Node.Path.join [| root; "auth.json" |] in
+  let fields =
+    [
+      (Edn_util.keyword "open-browser", Edn_util.bool false);
+      (Edn_util.keyword "http-base", Edn_util.string http_base);
+      (Edn_util.keyword "ws-url", Edn_util.string ws_url);
+    ]
+    @ extra
+  in
+  {
+    (config ~root_dir:root ~auth_path ~raw_file_config:(Edn_util.map fields) ())
+    with
+    http_base = Some http_base;
+    ws_url = Some ws_url;
+    timeout_span = Time.span_of_ms 500L;
+    login_timeout_span = Time.span_of_ms 8000L;
+  }
+
 let config_with_output config mode =
   { config with Cli_config.output_format = Some (Output.Mode.Packed mode) }
 
@@ -394,73 +421,6 @@ let resolve_config ?(env = [||]) globals =
   resolved.Cli_config.config
 
 let mode_text (Output.Mode.Packed mode) = Output.Mode.to_string mode
-
-let agent_task_entity ?(uuid = Some "11111111-1111-4111-8111-111111111111")
-    ?(tags = [| "logseq.class/Task" |]) ?(status = Some "todo")
-    ?(assignees = [| "build-host" |]) ?session_id () =
-  let tag_values =
-    tags |> Vec.of_array
-    |> Vec.map (fun ident ->
-        Edn_util.map_vec
-          (Vec.of_array
-             [|
-               (Edn_util.keyword "db/ident", Edn_util.keyword ident);
-               (Edn_util.keyword "block/title", Edn_util.string "Task");
-             |]))
-  in
-  let assignee_values =
-    assignees |> Vec.of_array
-    |> Vec.map (fun title ->
-        Edn_util.map_vec
-          (Vec.of_array
-             [| (Edn_util.keyword "block/title", Edn_util.string title) |]))
-  in
-  let fields =
-    Vec.of_array
-      [|
-        (Edn_util.keyword "db/id", Edn_util.int64 42L);
-        (Edn_util.keyword "block/title", Edn_util.string "Ship the CLI bridge");
-        (Edn_util.keyword "block/tags", Edn_util.vector_vec tag_values);
-        ( Edn_util.keyword "logseq.property/assignee",
-          Edn_util.vector_vec assignee_values );
-      |]
-  in
-  let fields =
-    match uuid with
-    | Some uuid ->
-        Vec.push_front fields
-          (Edn_util.keyword "block/uuid", Edn_util.string uuid)
-    | None -> fields
-  in
-  let fields =
-    match status with
-    | Some status ->
-        Vec.push_front fields
-          ( Edn_util.keyword "logseq.property/status",
-            Edn_util.map_vec
-              (Vec.of_array
-                 [|
-                   ( Edn_util.keyword "db/ident",
-                     Edn_util.keyword ("logseq.property/status." ^ status) );
-                 |]) )
-    | None -> fields
-  in
-  let fields =
-    match session_id with
-    | Some session_id ->
-        Vec.push_front fields
-          ( Edn_util.keyword "logseq.property.agent/session-id",
-            Edn_util.string session_id )
-    | None -> fields
-  in
-  Entity.of_value (Edn_util.map_vec fields)
-
-let routable_reason_text = function
-  | Agent.Missing_stable_uuid -> "missing-stable-uuid"
-  | Missing_task_tag -> "missing-task-tag"
-  | Not_todo -> "not-todo"
-  | Assignee_mismatch -> "assignee-mismatch"
-  | Already_routed -> "already-routed"
 
 let () =
   test "CLI parity output modes parse and mark structured modes" (fun () ->
@@ -1130,6 +1090,161 @@ let () =
         remove_tree root;
         fail_test (Printexc.to_string exn));
 
+  test_promise
+    "custom http-base does not change oauth authorize/token/logout urls"
+    (fun () ->
+      let root = temp_dir "logseq-cli-oauth-http-base-" in
+      let custom_sync = "http://127.0.0.1:18765" in
+      let capturing_server requests =
+        create_server (fun[@u] req res ->
+            let body = ref "" in
+            req_set_encoding req "utf8";
+            req_on_data req "data" (fun[@u] chunk -> body := !body ^ chunk);
+            req_on_end req "end" (fun[@u] () ->
+                ignore !body;
+                requests :=
+                  Vec.push_back !requests (req_method req ^ " " ^ req_url req);
+                write_json res 404 (error_response "not found")))
+      in
+      let login_authorize_url config ~state ~code =
+        let login =
+          effect_to_promise (Auth_state.login config Auth_state.Browser_login)
+        in
+        let callback_url =
+          Printf.sprintf "http://localhost:8765/auth/callback?state=%s&code=%s"
+            state code
+        in
+        let* () = fetch_with_retry 100 callback_url in
+        let* result = login in
+        match (expect_ok "login" result).details with
+        | Auth_state.Browser_login_result { authorize_url; _ } ->
+            Js.Promise.resolve authorize_url
+        | Password_login_result ->
+            fail_promise "expected a browser login result"
+      in
+      let logout_url config =
+        (expect_ok "logout" (effect_result "logout" (Auth_state.logout config)))
+          .logout_url
+      in
+      try
+        let default_logout =
+          logout_url (sync_oauth_config ~root ~http_base:custom_sync [])
+        in
+        expect_url_prefix "default logout" (default_oauth_idp ^ "/logout?")
+          default_logout;
+        expect_named_not_contains "logout ignores http-base" default_logout
+          custom_sync;
+        let domain_logout =
+          logout_url
+            (sync_oauth_config ~root ~http_base:custom_sync
+               [
+                 ( Edn_util.keyword "oauth-domain",
+                   Edn_util.string "idp.example.com" );
+               ])
+        in
+        expect_url_prefix "oauth-domain logout"
+          "https://idp.example.com/logout?" domain_logout;
+        let explicit_logout =
+          logout_url
+            (sync_oauth_config ~root ~http_base:custom_sync
+               [
+                 ( Edn_util.keyword "oauth-logout-endpoint",
+                   Edn_util.string "https://idp.example.com/custom-logout" );
+               ])
+        in
+        expect_url_prefix "explicit logout endpoint"
+          "https://idp.example.com/custom-logout?" explicit_logout;
+        let sync_requests = ref Vec.empty in
+        let* () =
+          with_server (capturing_server sync_requests) (fun http_base ->
+              let* result =
+                effect_to_promise
+                  (Auth_state.refresh_auth
+                     (sync_oauth_config ~root ~http_base
+                        [
+                          ( Edn_util.keyword "oauth-domain",
+                            Edn_util.string "127.0.0.1:1" );
+                        ])
+                     (sample_auth ~refresh_token:(Some "refresh-token-1") ()))
+              in
+              expect_error_code "refresh with unreachable oauth domain"
+                "auth-refresh-failed" result;
+              expect_int "token refresh ignores http-base" 0
+                (Vec.length !sync_requests);
+              Js.Promise.resolve pass)
+        in
+        let* () =
+          with_server (oauth_server ()) (fun token_base ->
+              let extra =
+                [
+                  ( Edn_util.keyword "oauth-token-endpoint",
+                    Edn_util.string (token_base ^ "/oauth2/token") );
+                ]
+              in
+              let* refreshed =
+                effect_to_promise
+                  (Auth_state.refresh_auth
+                     (sync_oauth_config ~root ~http_base:custom_sync extra)
+                     (sample_auth ~refresh_token:(Some "refresh-token-1") ()))
+              in
+              ignore (expect_ok "explicit token endpoint" refreshed);
+              Js.Promise.resolve pass)
+        in
+        let* () =
+          with_server (oauth_server ()) (fun token_base ->
+              let state = "fixed-test-state" in
+              let config =
+                sync_oauth_config ~root ~http_base:custom_sync
+                  [
+                    ( Edn_util.keyword "oauth-token-endpoint",
+                      Edn_util.string (token_base ^ "/oauth2/token") );
+                    (Edn_util.keyword "oauth-state", Edn_util.string state);
+                    ( Edn_util.keyword "oauth-client-id",
+                      Edn_util.string "test-client" );
+                  ]
+              in
+              let* authorize_url =
+                login_authorize_url config ~state ~code:"auth-code-1"
+              in
+              expect_url_prefix "default authorize"
+                (default_oauth_idp ^ "/oauth2/authorize?") authorize_url;
+              expect_named_not_contains "authorize ignores http-base"
+                authorize_url custom_sync;
+              Js.Promise.resolve pass)
+        in
+        let* () =
+          with_server (oauth_server ()) (fun token_base ->
+              let state = "fixed-authorize-state" in
+              let authorize_endpoint =
+                "https://idp.example.com/custom-authorize"
+              in
+              let config =
+                sync_oauth_config ~root ~http_base:custom_sync
+                  [
+                    ( Edn_util.keyword "oauth-authorize-endpoint",
+                      Edn_util.string authorize_endpoint );
+                    ( Edn_util.keyword "oauth-token-endpoint",
+                      Edn_util.string (token_base ^ "/oauth2/token") );
+                    (Edn_util.keyword "oauth-state", Edn_util.string state);
+                    ( Edn_util.keyword "oauth-client-id",
+                      Edn_util.string "test-client" );
+                  ]
+              in
+              let* authorize_url =
+                login_authorize_url config ~state ~code:"auth-code-2"
+              in
+              expect_url_prefix "explicit authorize endpoint"
+                (authorize_endpoint ^ "?") authorize_url;
+              expect_named_not_contains "explicit authorize ignores http-base"
+                authorize_url custom_sync;
+              Js.Promise.resolve pass)
+        in
+        remove_tree root;
+        Js.Promise.resolve pass
+      with exn ->
+        remove_tree root;
+        fail_promise (Printexc.to_string exn));
+
   test "CLI parity config resolves argv over env over file" (fun () ->
       let root = temp_dir "logseq-cli-parity-config-" in
       let cfg_path = Node.Path.join [| root; "cli.edn" |] in
@@ -1746,6 +1861,33 @@ let () =
       match request.globals.output_format with
       | Some (Output.Mode.Packed Output.Mode.Json) -> pass
       | _ -> fail_test "expected later json output mode");
+
+  Array.iter
+    (fun (name, argv) ->
+      test ("CLI parity parse rejects repeated graph options: " ^ name)
+        (fun () -> expect_parse_error_code name ":invalid-options" argv))
+    [|
+      ("short", [| "-g"; "a"; "graph"; "remove"; "-g"; "b" |]);
+      ("long", [| "--graph"; "a"; "graph"; "list"; "--graph"; "b" |]);
+      ("same value", [| "-g"; "a"; "graph"; "remove"; "-g"; "a" |]);
+      ("mixed aliases", [| "-g"; "a"; "graph"; "info"; "--graph"; "b" |]);
+      ("reverse aliases", [| "--graph"; "a"; "graph"; "list"; "-g"; "b" |]);
+      ("equals", [| "--graph=a"; "graph"; "remove"; "--graph=b" |]);
+      ("short equals", [| "-g=a"; "graph"; "remove"; "--graph=b" |]);
+      ("missing first value", [| "-g"; "--graph=a"; "graph"; "list" |]);
+      ("missing last value", [| "-g"; "a"; "graph"; "list"; "--graph" |]);
+      ("three occurrences", [| "-g=a"; "--graph=a"; "-g=a"; "graph"; "list" |]);
+      ("version", [| "-g=a"; "--graph=a"; "--version" |]);
+    |];
+
+  test "CLI parity parse does not count graph arguments after the terminator"
+    (fun () ->
+      let request =
+        expect_parse_ok "graph after terminator"
+          [| "-g"; "demo"; "upsert"; "block"; "--"; "--graph=content" |]
+      in
+      expect_equal "single graph" "demo"
+        (graph_text (expect_some "graph" request.globals.graph)));
 
   test "CLI parity parse supports list page filters and validation" (fun () ->
       let request =
@@ -3028,6 +3170,7 @@ let () =
                  {
                    id = Some 1L;
                    page = Some "Home";
+                   rename = None;
                    restore = false;
                    update_tags_edn = None;
                    update_properties_edn = None;
@@ -3122,6 +3265,7 @@ let () =
                 mode = Upsert.Create;
                 id = None;
                 page = Some "Home";
+                rename = None;
                 restore = false;
                 plan = Property.empty_update_plan;
               }
@@ -3171,6 +3315,7 @@ let () =
                 mode = Upsert.Update;
                 id = Some 50L;
                 page = None;
+                rename = None;
                 restore = false;
                 plan = Property.empty_update_plan;
               }
@@ -3235,6 +3380,7 @@ let () =
                 mode = Upsert.Create;
                 id = None;
                 page = Some "Home";
+                rename = None;
                 restore = true;
                 plan;
               }
@@ -3283,6 +3429,7 @@ let () =
                 mode = Upsert.Create;
                 id = None;
                 page = Some "Home";
+                rename = None;
                 restore = true;
                 plan = Property.empty_update_plan;
               }
@@ -3334,6 +3481,7 @@ let () =
                 mode = Upsert.Update;
                 id = Some 50L;
                 page = None;
+                rename = None;
                 restore = true;
                 plan = Property.empty_update_plan;
               }
@@ -3990,7 +4138,6 @@ let () =
         (fun () ->
           let root_uuid = "00000000-0000-4000-8000-000000000801" in
           let child_uuid = "00000000-0000-4000-8000-000000000802" in
-          let ref_uuid = "00000000-0000-4000-8000-000000000899" in
           let entity id uuid =
             Printf.sprintf "[\"^ \",\"~:db/id\",%d,\"~:block/uuid\",\"~u%s\"]"
               id uuid
@@ -4001,13 +4148,13 @@ let () =
                   Js.String.includes ~search:"thread-api/apply-outliner-ops"
                     body
                 then
-                  "[" ^ entity 801 root_uuid ^ "," ^ entity 899 ref_uuid ^ "]"
-                else if Js.String.includes ~search:child_uuid body then
-                  if missing_child then "null" else entity 802 child_uuid
-                else if Js.String.includes ~search:root_uuid body then
-                  entity 801 root_uuid
-                else if Js.String.includes ~search:ref_uuid body then
-                  entity 899 ref_uuid
+                  "[\"^ \",\"~:cli/created-block-ids\",[801,"
+                  ^ (if missing_child then "null" else "802")
+                  ^ "],\"~:result\",[" ^ entity 801 root_uuid ^ ","
+                  ^ entity 899 "00000000-0000-4000-8000-000000000899" ^ "]]"
+                else if Js.String.includes ~search:child_uuid body
+                     || Js.String.includes ~search:root_uuid body then
+                  "null"
                 else entity 627 "00000000-0000-4000-8000-000000000627")
           in
           with_server server (fun base_url ->
@@ -4234,7 +4381,7 @@ let () =
                 "target-not-found"
                 (Error.code_to_string err.Error.code)
           | None -> fail_test "expected add error");
-          expect_int "target was rechecked" 3 !pull_count;
+          expect_int "target was rechecked" 2 !pull_count;
           Js.Promise.resolve pass));
 
   test "CLI parity update build action validates property and tag edn"
@@ -5017,60 +5164,6 @@ let () =
                 name = Some "my-query";
                 inputs_edn = None;
               })));
-
-  test_promise "CLI parity query execute appends DSL rules for percent input"
-    (fun () ->
-      let raw_config =
-        Edn_util.map
-          [
-            ( Edn_util.keyword "custom-queries",
-              Edn_util.map
-                [
-                  ( Edn_util.string "task",
-                    Edn_util.map
-                      [
-                        ( Edn_util.keyword "inputs",
-                          Edn_util.vector
-                            [ Edn_util.string "task statuses set" ] );
-                        ( Edn_util.keyword "query",
-                          edn_of_string
-                            "[:find (pull ?b [*]) :in $ ?status % :where (task \
-                             ?b ?status)]" );
-                      ] );
-                ] );
-          ]
-      in
-      let cfg = config ~repo:"demo" ~raw_file_config:raw_config () in
-      let action =
-        expect_ok "task query build"
-          (Query.build cfg (Global_opts.create ())
-             (Query.Parsed_run
-                {
-                  query_edn = None;
-                  name = Some "task";
-                  inputs_edn = Some "[\"Todo\"]";
-                }))
-      in
-      let captured_body = ref None in
-      let server =
-        invoke_server (fun body ->
-            captured_body := Some body;
-            "[]")
-      in
-      with_server server (fun base_url ->
-          let cfg = { cfg with Cli_config.base_url = Some base_url } in
-          let* result =
-            effect_to_promise
-              (execute_with_output Query.execute action cfg Output.Mode.Human)
-          in
-          expect_bool "query execute ok" false (Cli_result.is_error result);
-          let body = expect_some "query request body" !captured_body in
-          expect_named_contains "query method" body "thread-api/q";
-          expect_named_contains "query input" body "Todo";
-          expect_named_contains "rules parent" body "parent";
-          expect_named_contains "rules class extends" body "class-extends";
-          expect_named_contains "rules task" body "task";
-          Js.Promise.resolve pass));
 
   test "CLI parity query list merges built-in and custom query metadata"
     (fun () ->
@@ -6907,6 +7000,22 @@ let () =
         ":invalid-options"
         [| "graph"; "validate"; "--fields"; "id" |]);
 
+  test "CLI parity zsh completion quotes apostrophes in command descriptions"
+    (fun () ->
+      let registry = (Cli.make_app_context ()).Cli.registry in
+      let command =
+        expect_some "graph list command"
+          (Command_registry.find_by_path
+             (Vec.of_array [| "graph"; "list" |]) registry)
+      in
+      let registry =
+        Command_registry.make
+          (Vec.singleton { command with doc = "List today's Journal" })
+      in
+      let zsh = Completion.generate Cli_primitive.Zsh registry in
+      expect_named_contains "zsh subcommand description" zsh
+        "'list:List today'\\''s Journal'");
+
   test "CLI parity completion generation includes top nested and value cases"
     (fun () ->
       let registry = (Cli.make_app_context ()).Cli.registry in
@@ -7408,63 +7517,6 @@ let () =
         remove_tree root;
         fail_test (Printexc.to_string exn));
 
-  test "CLI parity agent name resolves config hostname and invalid blanks"
-    (fun () ->
-      let with_raw raw =
-        { (config ()) with Cli_config.raw_file_config = Some raw }
-      in
-      expect_equal "configured agent" "bridge-a"
-        (expect_ok "configured agent"
-           (Agent.resolve_agent_name
-              (with_raw
-                 (Edn_util.map
-                    [
-                      ( Edn_util.keyword "agent-name",
-                        Edn_util.string " bridge-a " );
-                    ]))
-              (Some "fallback-host")));
-      expect_equal "hostname fallback" "fallback-host"
-        (expect_ok "hostname fallback"
-           (Agent.resolve_agent_name (config ()) (Some "fallback-host")));
-      expect_error_code "blank configured agent" ":agent-name-invalid"
-        (Agent.resolve_agent_name
-           (with_raw
-              (Edn_util.map
-                 [ (Edn_util.keyword "agent-name", Edn_util.string "   ") ]))
-           (Some "fallback-host"));
-      let platform_hostname =
-        expect_ok "missing hostname falls back to platform hostname"
-          (Agent.resolve_agent_name (config ()) (Some ""))
-      in
-      expect_bool "platform hostname non-empty" true
-        (String.trim platform_hostname <> ""));
-
-  test "CLI parity agent task routing returns explicit non-routable reasons"
-    (fun () ->
-      (match
-         Agent.routable_task_decision (agent_task_entity ())
-           ~agent_name:"build-host"
-       with
-      | Agent.Routable -> pass
-      | Not_routable reason ->
-          fail_test ("expected routable, got " ^ routable_reason_text reason));
-      let expect_reason name expected entity =
-        match Agent.routable_task_decision entity ~agent_name:"build-host" with
-        | Agent.Not_routable reason ->
-            expect_equal name expected (routable_reason_text reason)
-        | Routable -> fail_test (name ^ ": expected non-routable")
-      in
-      expect_reason "missing uuid" "missing-stable-uuid"
-        (agent_task_entity ~uuid:None ());
-      expect_reason "missing task tag" "missing-task-tag"
-        (agent_task_entity ~tags:[||] ());
-      expect_reason "done status" "not-todo"
-        (agent_task_entity ~status:(Some "done") ());
-      expect_reason "assignee mismatch" "assignee-mismatch"
-        (agent_task_entity ~assignees:[| "other-host" |] ());
-      expect_reason "already routed" "already-routed"
-        (agent_task_entity ~session_id:"codex-1" ()));
-
   test "CLI parity parse covers additional command option surfaces" (fun () ->
       let list_node =
         expect_parse_ok "list node"
@@ -7640,8 +7692,8 @@ let () =
           expect_equal "graph password" "secret"
             (expect_some "graph password" opts.e2ee_password)
       | _ -> fail_test "expected graph create");
-      expect_parse_error_code "unknown agent subcommand" ":unknown-command"
-        [| "agent"; "bridge"; "list" |];
+      expect_parse_error_code "unknown bot subcommand" ":unknown-command"
+        [| "bot"; "list" |];
       expect_parse_error_code "unknown option" ":invalid-options"
         [| "server"; "cleanup"; "--graph"; "demo"; "--unknown"; "x" |]);
 

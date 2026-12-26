@@ -62,7 +62,7 @@ env:
   CLOJURE_VERSION: '1.12.4.1618'
   NODE_VERSION: '24'
   JAVA_VERSION: '21'
-  OCAML_VERSION: '5.1.1'
+  OCAML_VERSION: '5.5.2'
 
 jobs:
   compile-cljs:
@@ -125,6 +125,9 @@ jobs:
         uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: ${{ env.OCAML_VERSION }}
+
+      - name: Pin Dune 3.24.2
+        run: opam pin add --no-action --yes dune 3.24.2
 
       - name: Fetch OCaml deps
         run: cd cli && opam install . --deps-only --with-test --yes
@@ -631,7 +634,7 @@ jobs:
   build-macos-arm64:
     if: ${{ github.event.inputs.windows-only != 'true' }}
     needs: [ compile-cljs ]
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Download The Static Asset
         uses: actions/download-artifact@v4

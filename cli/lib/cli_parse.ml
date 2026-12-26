@@ -15,6 +15,16 @@ let option_value key options =
 
 let option_present key options = Vec.mem_assoc key options
 
+let validate_graph_option options =
+  let count =
+    Vec.fold_left
+      (fun count (key, _) -> if key = "graph" then count + 1 else count)
+      0 options
+  in
+  if count > 1 then
+    Error (Error.invalid_options "Option --graph may only be specified once")
+  else Ok ()
+
 let normalize_key = function
   | "-g" -> Some "graph"
   | "-o" -> Some "output"
@@ -45,7 +55,7 @@ let boolean_option = function
   | "fix" | "force" | "include-built-in" | "include-journal" | "journal-only"
   | "include-hidden" | "with-properties" | "with-extends" | "with-classes"
   | "with-type" | "page-hierarchy" | "linked-references" | "ref-id-footer"
-  | "progress" | "upload-keys" | "pretty-print" | "dry-run" ->
+  | "progress" | "upload-keys" | "pretty-print" | "dry-run" | "no-repeat" ->
       true
   | _ -> false
 
@@ -250,6 +260,7 @@ let allowed_options_for_path path =
       [|
         "id";
         "page";
+        "rename";
         "restore";
         "update-tags";
         "update-properties";
@@ -330,6 +341,13 @@ let allowed_options_for_path path =
   else if path3 path "sync" "config" "set" then Vec.empty
   else if path2 path "debug" "pull" then
     option_names [| "id"; "uuid"; "ident" |]
+  else if path2 path "bot" "listen" then option_names [| "bot"; "workspace"; "agent" |]
+  else if path3 path "bot" "scheduled" "list" then option_names [| "bot" |]
+  else if path3 path "bot" "scheduled" "create" then
+    option_names [| "bot"; "content"; "scheduled"; "repeat" |]
+  else if path3 path "bot" "scheduled" "update" then
+    option_names [| "bot"; "uuid"; "content"; "scheduled"; "repeat"; "no-repeat" |]
+  else if path3 path "bot" "scheduled" "cancel" then option_names [| "bot"; "uuid" |]
   else if path1 path "doctor" then option_names [| "dev-script" |]
   else if path1 path "login" then option_names [| "username"; "password" |]
   else if
@@ -540,10 +558,11 @@ let validate_option_values path options =
       else Ok ())
 
 let validate_options path options =
-  Error.bind (validate_known_options path options) (fun () ->
-      Error.bind (validate_boolean_option_values options) (fun () ->
-          Error.bind (validate_global_values options) (fun () ->
-              validate_option_values path options)))
+  Error.bind (validate_graph_option options) (fun () ->
+      Error.bind (validate_known_options path options) (fun () ->
+          Error.bind (validate_boolean_option_values options) (fun () ->
+              Error.bind (validate_global_values options) (fun () ->
+                  validate_option_values path options))))
 
 let sync_config_key_or_error = function
   | None -> Ok None
@@ -633,6 +652,7 @@ let parsed_upsert_command ?(args = Vec.empty) options = function
                 id = int64_option "id" options;
                 page = option_value "page" options;
                 restore = option_present "restore" options;
+                rename = option_value "rename" options;
                 update_tags_edn = option_value "update-tags" options;
                 update_properties_edn = option_value "update-properties" options;
                 remove_tags_edn = option_value "remove-tags" options;
@@ -1118,8 +1138,35 @@ let parse ?stdin argv =
                           | Ok ident -> Some ident
                           | Error _ -> None);
                     })))
-    | [| "agent"; "bridge" |] ->
-        make [| "agent"; "bridge" |] (Agent Agent.Parsed_bridge)
+    | [| "bot"; "scheduled"; ("list" | "create" | "update" | "cancel" as verb) |] ->
+        let field key =
+          if option_present key options then
+            Some (Option.value ~default:"" (option_value key options))
+          else None
+        in
+        let command = match verb with
+          | "list" -> Bot.List_tasks
+          | "cancel" -> Bot.Cancel_task (field "uuid")
+          | "create" -> Bot.Create_task
+          | _ -> Bot.Update_task (field "uuid")
+        in
+        make [| "bot"; "scheduled"; verb |]
+          (Bot (Bot.Parsed_scheduled {
+            command; name = field "bot"; content = field "content"; scheduled = field "scheduled";
+            repeat = field "repeat"; no_repeat = bool_option_value "no-repeat" options = Some true }))
+    | [| "bot"; "listen" |] ->
+        let name = option_value "bot" options in
+        let workspace =
+          if option_present "workspace" options then
+            Some (Option.value ~default:"" (option_value "workspace" options))
+          else None
+        in
+        let agent =
+          if option_present "agent" options then
+            Some (Option.value ~default:"" (option_value "agent" options))
+          else None
+        in
+        make [| "bot"; "listen" |] (Bot (Bot.Parsed_listen { name; workspace; agent }))
     | [| "doctor" |] ->
         make [| "doctor" |]
           (Doctor

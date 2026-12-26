@@ -184,6 +184,11 @@
 
 (def ^:private ops-validator (m/validator ops-schema))
 
+(defn validate-ops!
+  "Validates canonical operation shapes before any graph changes."
+  [ops]
+  (assert (ops-validator ops) ops))
+
 (defn- reaction-user-id
   [reaction]
   (:db/id (:logseq.property/created-by-ref reaction)))
@@ -426,8 +431,11 @@
     (apply ldb/transact! conn args)
 
     :create-page
-    (let [[title options] args]
-      (reset! *result (outliner-page/create! conn title (or options {}))))
+    (let [[title options] args
+          result (outliner-page/create! conn title (dissoc (or options {}) :require-planned-uuid?))]
+      (when (and (:require-planned-uuid? options) (not= (:uuid options) (second result)))
+        (throw (ex-info "Referenced page changed during insert. Retry the request." {:title title})))
+      (reset! *result result))
 
     :rename-page
     (let [[page-uuid new-title] args]
@@ -462,31 +470,78 @@
   [[op _args]]
   (= :batch-import-edn op))
 
-(defn apply-ops!
+(defn operation-options
+  "Builds common batch metadata while preserving caller execution options.
+
+  | Option | Meaning |
+  | --- | --- |
+  | `:outliner-op` | Transaction label; defaults to the operation for a single-operation batch. |
+  | `:db-sync/tx-id` | Transaction UUID; generated when absent. |
+  | `:additional-tx` | Additional datoms to apply once after the operations. |
+  | `:current-block` | Execution context excluded from committed metadata. |
+
+  Other caller options are forwarded. Connection, local-transaction and import
+  metadata are derived here for both canonical and raw-content batches."
   [conn ops opts]
-  (assert (ops-validator ops) ops)
-  (let [semantic-ops (atom [])
-        single-op-outliner-op (when (= 1 (count ops))
-                                (first (first ops)))
-        opts' (cond-> (assoc opts
+  (let [default-outliner-op (when (= 1 (count ops)) (ffirst ops))
+        options (cond-> (assoc opts
                              :transact-opts {:conn conn}
                              :local-tx? true
                              :db-sync/tx-id (or (:db-sync/tx-id opts) (random-uuid)))
-                (and single-op-outliner-op
+                (and default-outliner-op
                      (nil? (:outliner-op opts)))
-                (assoc :outliner-op single-op-outliner-op)
+                (assoc :outliner-op default-outliner-op)
 
                 (some import-edn-op? ops)
-                (assoc ::sqlite-export/imported-data? true))
+                (assoc ::sqlite-export/imported-data? true))]
+    options))
+
+(defn- resolve-relative-position
+  "Resolve against the transaction snapshot and record the concrete op for replay."
+  [db [op args :as entry]]
+  (if-let [position (when (#{:insert-blocks :move-blocks} op)
+                      (:relative-position (nth args 2)))]
+    (let [[items target-id opts] args
+          live-node (fn [id]
+                      (let [node (d/entity db [:block/uuid id])]
+                        (when (or (nil? node) (ldb/recycled? node))
+                          (throw (ex-info "Block no longer exists" {:block/uuid id})))
+                        node))
+          target (live-node target-id)
+          moving (when (= op :move-blocks) (mapv live-node items))
+          moving-ids (set (map :db/id moving))
+          [anchor placement] (outliner-core/resolve-position db target position moving-ids)]
+      (when-not (and anchor
+                     (if moving
+                       (and (not-any? #(contains? moving-ids (:db/id %))
+                                      (ldb/get-block-parents db target-id {}))
+                            (outliner-core/move-allowed? db moving anchor placement))
+                       (outliner-core/insert-allowed? db anchor placement)))
+        (throw (ex-info "Invalid block position" {:target target-id :position position})))
+      [op [items (:block/uuid anchor) (merge (dissoc opts :relative-position) placement)]])
+    entry))
+
+(defn apply-ops!
+  [conn ops opts]
+  (validate-ops! ops)
+  (let [semantic-ops (atom [])
+        opts' (operation-options conn ops opts)
         *result (atom nil)]
 
     (ldb/batch-transact-with-temp-conn!
      conn (dissoc opts' :additional-tx :transact-opts :current-block)
      (fn [temp-conn _tx-data]
-       (doseq [[op args :as op-entry] ops]
-         (let [result (apply-op! temp-conn opts' *result op-entry)
+       (doseq [entry ops]
+         (let [[op args :as op-entry] (resolve-relative-position @temp-conn entry)
+               result (apply-op! temp-conn opts' *result op-entry)
                [_ [blocks target-id insert-opts]] (first (get-in result [:tx-meta :outliner-ops]))
                op-entry (case op
+                          :upsert-property (let [[_ schema property-opts] args]
+                                             [:upsert-property [(:db/ident result) schema property-opts]])
+                          :create-page (let [[title page-opts] args]
+                                         [:create-page [title (-> page-opts
+                                                                  (dissoc :require-planned-uuid?)
+                                                                  (assoc :uuid (second result)))]])
                           :insert-blocks (when result [:insert-blocks [blocks target-id insert-opts]])
                           :apply-template (when result [:apply-template [(first args) target-id
                                                                          (assoc insert-opts :template-blocks blocks)]])

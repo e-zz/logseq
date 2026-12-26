@@ -241,6 +241,8 @@
 (def ^:export restore_block cli-based-api/restore-block)
 (def ^:export get_recycled_block cli-based-api/get-recycled-block)
 (def ^:export upsert_nodes cli-based-api/upsert-nodes)
+(def ^:export insert_block_tree cli-based-api/insert-block-tree)
+(def ^:export move_blocks cli-based-api/move-blocks)
 (def ^:export import_edn (ensure-db-graph cli-based-api/import-edn))
 (def ^:export export_edn (ensure-db-graph cli-based-api/export-edn))
 

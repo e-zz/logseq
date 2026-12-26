@@ -7,6 +7,7 @@
             [logseq.db-worker.daemon :as daemon]
             [frontend.worker.platform.node :as platform-node]
             [frontend.worker.state :as worker-state]
+            [frontend.worker.sync.download :as sync-download]
             [lambdaisland.glogi :as log]
             [logseq.common.graph-dir :as graph-dir]
             [logseq.common.version :as build-version]
@@ -207,7 +208,10 @@
    (<close-after!
     (<invoke! proxy "thread-api/db-sync-stop" :thread-api/db-sync-stop [])
     (fn []
-      (when-let [drain! (::platform-node/drain-writes! @*platform)] (drain!))))
+      (<close-after!
+       (sync-download/close-import-state-for-repo! repo)
+       (fn []
+         (when-let [drain! (::platform-node/drain-writes! @*platform)] (drain!))))))
    #(<invoke! proxy "thread-api/close-db" :thread-api/close-db [repo])))
 
 (def ^:private non-repo-methods
@@ -219,6 +223,7 @@
     :thread-api/db-sync-update-presence
     :thread-api/db-sync-ensure-user-rsa-keys
     :thread-api/list-db
+    :thread-api/scan-file-graph
     :thread-api/get-version
     :thread-api/set-context
     :thread-api/sync-app-state

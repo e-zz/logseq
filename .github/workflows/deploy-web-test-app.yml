@@ -1,8 +1,8 @@
-name: Deploy DB Test Version to Cloud
+name: Deploy Test Version to Cloud
 
 on:
   push:
-    branches: ["test/db"]
+    branches: ["dev"]
 
 env:
   CLOJURE_VERSION: "1.12.4.1618"
@@ -11,6 +11,12 @@ env:
 
 jobs:
   build-and-deploy:
+    environment:
+      name: >-
+        ${{ (github.event_name != 'push' ||
+             contains(fromJSON(vars.CI_TRUSTED_AUTHOR_IDS), fromJSON(github.actor_id)))
+            && 'ci-auto' || 'ci-review' }}
+      deployment: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -60,8 +66,8 @@ jobs:
 
       - name: Set Build Environment Variables
         run: |
-          echo "ENABLE_FILE_SYNC_PRODUCTION=true" >> $GITHUB_ENV
-          echo "ENABLE_RTC_SYNC_PRODUCTION=true" >> $GITHUB_ENV
+          echo "ENABLE_FILE_SYNC_PRODUCTION=true" >> "$GITHUB_ENV"
+          echo "ENABLE_RTC_SYNC_PRODUCTION=true" >> "$GITHUB_ENV"
 
       - name: Build Released-Web
         run: |
@@ -89,4 +95,4 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: 2553ea8236c11ea0f88de28fce1cbfee
           gitHubToken: ${{ secrets.GITHUB_TOKEN }}
-          command: pages deploy public --project-name logseq-db-test --branch main
+          command: pages deploy public --project-name logseq-db-test --branch dev

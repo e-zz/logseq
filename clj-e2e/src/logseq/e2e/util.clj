@@ -5,16 +5,15 @@
             [logseq.e2e.assert :as assert]
             [logseq.e2e.keyboard :as k]
             [logseq.e2e.locator :as loc]
-            [wally.main :as w]
-            [wally.repl :as repl])
+            [wally.main :as w])
   (:import [com.microsoft.playwright
             Locator$PressSequentiallyOptions
-            Locator$FilterOptions
             Locator$ClickOptions
             Page$GetByTextOptions
             TimeoutError]
            [com.microsoft.playwright.options
-            MouseButton]))
+            MouseButton]
+           [org.opentest4j AssertionFailedError]))
 
 (defn repeat-until-visible
   [n q repeat-fn]
@@ -22,9 +21,15 @@
     (loop [i n]
       (repeat-fn)
       (let [visible?
+            ;; assert-is-visible fails with AssertionFailedError, not TimeoutError:
+            ;; catching only TimeoutError let the first miss end the retries
             (try
               (assert/assert-is-visible q)
               (catch TimeoutError e
+                (if (zero? i)
+                  (throw e)
+                  false))
+              (catch AssertionFailedError e
                 (if (zero? i)
                   (throw e)
                   false)))]
@@ -215,17 +220,12 @@
 (def mac? (= "Mac OS X" (System/getProperty "os.name")))
 
 (defn login-test-account
-  [& {:keys [username password]
-      :or {username "e2etest"
-           password "Logseq-e2e"}}]
-  (w/eval-js "localStorage.setItem(\"login-enabled\",true);")
-  (w/click ".toolbar-dots-btn")
-  (w/click "div:text(\"Login\")")
-  (input username)
-  (k/tab)
-  (input password)
-  (w/click ".cp__user-login button[type=\"submit\"]")
-  (w/wait-for-not-visible ".cp__user-login"))
+  "RTC tests are already logged in: `open-2-pages` injects the local db-sync
+  server URL and the test account's tokens through the init script before
+  first navigation, so no Cognito UI login is needed. This verifies the
+  injected login is present so a missing init script fails fast."
+  []
+  (is (some? (w/eval-js "localStorage.getItem('id-token')"))))
 
 (defn goto-journals
   []

@@ -13,6 +13,7 @@
    [frontend.worker.state :as worker-state]
    [frontend.worker.sync.client-op :as client-op]
    [logseq.common.util :as common-util]
+   [logseq.common.util.date-time :as date-time-util]
    [logseq.db :as ldb]
    [logseq.db.common.initial-data :as common-initial-data]
    [logseq.db.common.reference :as db-reference]))
@@ -132,34 +133,49 @@
 
 (declare block-refs-count block-positioned-properties-map)
 
+(defn- journal-title-format
+  [db]
+  (or (when-let [journal-class-id (d/entid db :logseq.class/Journal)]
+        (eavt-scalar db journal-class-id :logseq.property.journal/title-format))
+      date-time-util/default-journal-title-formatter))
+
+(defn- computed-journal-title
+  "Journal headings follow the current title-format even when the stored datom is stale."
+  [db entity-id]
+  (when-let [journal-day (and (tagged-with-ident? db entity-id :logseq.class/Journal)
+                              (eavt-scalar db entity-id :block/journal-day))]
+    (date-time-util/int->journal-title journal-day (journal-title-format db))))
+
 (defn renderer-display-title
   "Return the renderer-facing block title with id refs resolved."
   [db entity-id]
-  (let [stored-title (eavt-scalar db entity-id :block/title)]
-    (cond
-      (and (string? stored-title)
-           (string/includes? stored-title "[["))
-      (:block/title (d/entity db entity-id))
+  (or (computed-journal-title db entity-id)
+      (let [stored-title (eavt-scalar db entity-id :block/title)]
+        (cond
+          (and (string? stored-title)
+               (string/includes? stored-title "[["))
+          (:block/title (d/entity db entity-id))
 
-      (string? stored-title)
-      stored-title
+          (string? stored-title)
+          stored-title
 
-      :else
-      nil)))
+          :else
+          nil))))
 
 (defn renderer-raw-title
   [db entity-id]
-  (let [stored-title (eavt-scalar db entity-id :block/title)]
-    (cond
-      (and (string? stored-title)
-           (string/includes? stored-title "[["))
-      (:block/raw-title (d/entity db entity-id))
+  (or (computed-journal-title db entity-id)
+      (let [stored-title (eavt-scalar db entity-id :block/title)]
+        (cond
+          (and (string? stored-title)
+               (string/includes? stored-title "[["))
+          (:block/raw-title (d/entity db entity-id))
 
-      (string? stored-title)
-      stored-title
+          (string? stored-title)
+          stored-title
 
-      :else
-      nil)))
+          :else
+          nil))))
 
 (defn canonical-block
   [db entity]
@@ -721,10 +737,12 @@
   [db repo id]
   (let [block (d/entity db id)
         title (string/lower-case (:block/title block))
+        page-ids (ldb/page-alias-set db id)
         result (search-handler/search-blocks repo title {:limit 100})]
     (boolean (some (fn [candidate]
                      (let [candidate (d/entity db (:db/id candidate))]
-                       (and (not= id (:db/id candidate))
+                       (and (not (contains? page-ids (:db/id candidate)))
+                            (not (contains? page-ids (:db/id (:block/page candidate))))
                             (not ((set (map :db/id (:block/refs candidate))) id))
                             (string/includes? (string/lower-case (:block/title candidate)) title))))
                    result))))

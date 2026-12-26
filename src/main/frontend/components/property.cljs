@@ -176,6 +176,7 @@
 (hsx/defc property-select
   [select-opts]
   (let [[properties set-properties!] (hooks/use-state nil)
+        [conversion-page set-conversion-page!] (hooks/use-state nil)
         [q set-q!] (hooks/use-state "")]
     (hooks/use-effect!
      (fn []
@@ -187,15 +188,17 @@
      [])
     (hooks/use-effect!
      (fn []
-       (p/let [repo (state/get-current-repo)
-               block (when-not (string/blank? q)
-                       (db-async/<get-block repo q {:children? false}))
-               internal-page-exists? (entity/internal-page? block)]
-         (when internal-page-exists?
-           (set-properties!
-            (cons (assoc block :convert-page-to-property? true) properties)))))
+       (let [active? (volatile! true)]
+         (when-not (string/blank? q)
+           (p/let [block (db-async/<get-block (state/get-current-repo) q {:children? false})]
+             (when (and @active? (entity/internal-page? block) (not (ldb/hidden? block)))
+               (set-conversion-page! [q (assoc block :convert-page-to-property? true)]))))
+         #(vreset! active? false)))
      [q])
     (let [transform-fn (:transform-fn select-opts)
+          property-options (if (= q (first conversion-page))
+                             (cons (second conversion-page) properties)
+                             properties)
           items (->>
                  (map (fn [x]
                         (let [convert? (:convert-page-to-property? x)]
@@ -219,7 +222,7 @@
                            :db/ident (:db/ident x)
                            :block/title (or (db-property/built-in-display-title x t)
                                             (:block/title x))
-                           :convert-page-to-property? convert?})) properties)
+                           :convert-page-to-property? convert?})) property-options)
                  (util/distinct-by-last-wins (fn [item] (or (:value item) (:db/ident item)))))
           property-transform-fn (fn [results input]
                                   (let [results (prefer-exact-property-title-match results input)
@@ -244,6 +247,7 @@
                          :show-new-when-not-exact-match? true
                          ;; :exact-match-exclude-items (fn [s] (contains? excluded-properties s))
                          :input-default-placeholder (t :property/add-or-change)
+                         :input-debounce-ms 25
                          :on-input set-q!
                          :transform-fn property-transform-fn}
                         select-opts))]])))
@@ -339,31 +343,38 @@
   [block property class-schema?]
   (let [title (db-property/built-in-display-title property t)
         description (property-description-title property)
+        show-menu! (fn [^js e]
+                     (shui/popup-show! (.-currentTarget e)
+                                       (fn []
+                                         (property-config/property-dropdown property block {:debug? (.-altKey e)
+                                                                                            :class-schema? class-schema?}))
+                                       {:content-props
+                                        {:class "ls-property-dropdown as-root"
+                                         :onEscapeKeyDown (fn [e]
+                                                            (util/stop e)
+                                                            (shui/popup-hide!)
+                                                            (when-let [input (state/get-input)]
+                                                              (.focus input)))}
+                                        :align "start"
+                                        :dropdown-menu? true
+                                        :as-dropdown? true}))
         key-title (shui/trigger-as
                    :a
                    {:tabIndex 0
                     :class "property-k flex select-none jtrigger w-full"
                     :on-pointer-down (fn [^js e]
-                                       (when (util/meta-key? e)
+                                       ;; Prevent the page title from recording a pending context menu.
+                                       (when (util/right-click? e)
+                                         (util/stop-propagation e))
+                                       (when (and (zero? (.-button e)) (util/meta-key? e))
                                          (route-handler/redirect-to-page! (:block/uuid property))
                                          (.preventDefault e)))
-                    :on-click (fn [^js/MouseEvent e]
+                    :on-click (fn [e]
                                 (when-not (util/meta-key? e)
-                                  (shui/popup-show! (.-target e)
-                                                    (fn []
-                                                      (property-config/property-dropdown property block {:debug? (.-altKey e)
-                                                                                                         :class-schema? class-schema?}))
-                                                    {:content-props
-                                                     {:class "ls-property-dropdown as-root"
-                                                      :onEscapeKeyDown (fn [e]
-                                                                         (util/stop e)
-                                                                         (shui/popup-hide!)
-                                                                         (when-let [input (state/get-input)]
-                                                                           (.focus input)))}
-                                                     :align "start"
-                                                     :dropdown-menu? true
-                                                     :as-dropdown? true})))}
-
+                                  (show-menu! e)))
+                    :on-context-menu (fn [e]
+                                       (util/stop e)
+                                       (show-menu! e))}
                    title)]
     (if (string/blank? description)
       key-title
@@ -443,7 +454,7 @@
        (icon-component/icon icon {:size 16 :color? true})])))
 
 (hsx/defc bidirectional-property-group
-  [value class-uuid entity-uuids]
+  [value class-uuid title entity-uuids]
   (let [class (db-hooks/use-block class-uuid)]
     (when class
       (shui/tabs-trigger
@@ -454,7 +465,7 @@
         :data-entity-count (count entity-uuids)}
        [:span.inline-flex.items-center.gap-1.5
         (bidirectional-tab-icon class)
-        [:span (:block/title class)]]))))
+        [:span title]]))))
 
 (hsx/defc bidirectional-properties-section
   [groups]
@@ -470,8 +481,8 @@
         (shui/tabs-list
          {:variant :line
           :class "h-8 gap-3"}
-         (for [{:keys [value class-uuid entity-uuids]} groups]
-           (bidirectional-property-group value class-uuid entity-uuids)))
+         (for [{:keys [value class-uuid title entity-uuids]} groups]
+           (bidirectional-property-group value class-uuid title entity-uuids)))
         (for [{:keys [value entity-uuids]} groups]
           (shui/tabs-content
            {:key (str "bidirectional-tab-content-" value)
@@ -962,6 +973,31 @@
   [{:keys [page-title? sidebar-properties? tag-dialog?]}]
   (boolean (or page-title? sidebar-properties? tag-dialog?)))
 
+(defn- show-hidden-properties-toggle?
+  "Show hidden properties must remain available on page-title surfaces and the
+  current page/zoom-in root whenever hidden properties exist."
+  [block opts {:keys [hidden-properties current-route-page? root-block?]}]
+  (boolean
+   (and (seq hidden-properties)
+        (or current-route-page?
+            root-block?
+            (page-title-property-surface? opts))
+        (not (block-below-pill-owns-hidden-toggle? block opts)))))
+
+(defn- properties-area-hidden-only-early-nil?
+  "Nested blocks with only hidden properties stay collapsed. Do not early-return
+  nil when a Show hidden properties control would be shown."
+  [{:keys [full-properties hidden-properties root-block? sidebar-properties?
+           class? show-hidden-properties? show-hidden-properties-toggle-button?]}]
+  (boolean
+   (and (empty? full-properties)
+        (seq hidden-properties)
+        (not root-block?)
+        (not sidebar-properties?)
+        (not class?)
+        (not show-hidden-properties?)
+        (not show-hidden-properties-toggle-button?))))
+
 (hsx/defc ^:large-vars/cleanup-todo properties-area
   [target-block {:keys [sidebar-properties? tag-dialog? skip-bidirectional-properties?] :as opts}]
   (let [id (hooks/use-memo #(str (random-uuid)) [])
@@ -980,15 +1016,22 @@
                 class-properties-property-uuid]}
         (use-display-properties block opts true show-empty-and-hidden?)
         current-route-page? (= (str (:block/uuid block)) (state/get-current-page))
-        show-hidden-properties-toggle-button? (and (seq hidden-properties)
-                                                   (or current-route-page?
-                                                       root-block?)
-                                                   (not (block-below-pill-owns-hidden-toggle? target-block opts)))]
+        show-hidden-properties-toggle-button? (show-hidden-properties-toggle?
+                                               target-block
+                                               opts
+                                               {:hidden-properties hidden-properties
+                                                :current-route-page? current-route-page?
+                                                :root-block? root-block?})]
     [:<>
      (cond
-       (and (empty? full-properties) (seq hidden-properties) (not root-block?) (not sidebar-properties?)
-            (not class?)
-            (not show-hidden-properties?))
+       (properties-area-hidden-only-early-nil?
+        {:full-properties full-properties
+         :hidden-properties hidden-properties
+         :root-block? root-block?
+         :sidebar-properties? sidebar-properties?
+         :class? class?
+         :show-hidden-properties? show-hidden-properties?
+         :show-hidden-properties-toggle-button? show-hidden-properties-toggle-button?})
          nil
 
        (and (empty? full-properties) (empty? hidden-properties) (not class?))

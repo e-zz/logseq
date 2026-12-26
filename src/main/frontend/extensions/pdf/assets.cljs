@@ -58,7 +58,7 @@
               (assets-handler/normalize-asset-resource-url original-path))
         filename' (if protocol-link?
                     filename
-                    (some-> url (js/decodeURIComponent)
+                    (some-> url (common-util/safe-decode-uri-component)
                             (get-in-repo-assets-full-filename)
                             (string/replace '"/" "_")))
         filekey (gp-exporter/safe-sanitize-file-name
@@ -71,7 +71,9 @@
        :block         block
        :identity      (subs key (- (count key) 15))
        :filename      filename
-       :url           url
+       :url           (or (when (util/electron?)
+                            (assets-handler/file-url->assets-url url))
+                          url)
        :hls-file      (str "assets/" key ".edn")
        :original-path original-path})))
 
@@ -295,7 +297,7 @@
 (defn- db-based-persist-hl-area-image
   [repo png]
   (let [file (js/File. #js [png] "pdf area highlight.png")]
-    (<save-or-reuse-asset! repo [file] [:pdf-area? true] file)))
+    (<save-or-reuse-asset! repo [file] [:save-only? true] file)))
 
 (defn- persist-hl-area-image
   [repo-url _repo-dir _current _new-hl _old-hl png]

@@ -84,9 +84,12 @@
     (identical? "db" (:kv/value (entity-memoized db :logseq.kv/db-type)))))
 
 (defn- get-journal-title
+  "Journal headings follow the current title-format, not the stored datom."
   [db e]
-  (date-time-util/int->journal-title (:block/journal-day e)
-                                     (:logseq.property.journal/title-format (entity-memoized db :logseq.class/Journal))))
+  (date-time-util/int->journal-title
+   (:block/journal-day e)
+   (or (:logseq.property.journal/title-format (entity-memoized db :logseq.class/Journal))
+       date-time-util/default-journal-title-formatter)))
 
 (defn- get-block-title
   [^Entity e k default-value]
@@ -125,7 +128,7 @@
               new-ids (into #{} (remove seen) extends-ids)]
           (recur new-ids (into seen new-ids)))))))
 
-(defn- property-default-applies?
+(defn property-default-applies?
   "A default defined on a class-declared property only applies to members of
    those classes. Properties declared by no class keep their global default."
   [db eid property-eid]

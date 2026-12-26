@@ -364,6 +364,14 @@
     (let [[_repo expected-blocks] args]
       (api-tools/read-upsert-blocks db expected-blocks))
 
+    :thread-api/api-build-insert-block-tree
+    (let [[_repo tool-args] args]
+      (api-tools/build-insert-block-tree db tool-args))
+
+    :thread-api/api-build-move-blocks
+    (let [[_repo tool-args] args]
+      (api-tools/build-move-blocks db tool-args))
+
     :thread-api/export-edn
     {:export-edn-error "Export EDN is not available in plugin API unit tests"}
 
